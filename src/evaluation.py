@@ -1,0 +1,167 @@
+from pathlib import Path
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.metrics import (
+    average_precision_score,
+    classification_report,
+    confusion_matrix,
+    precision_recall_curve,
+    roc_auc_score,
+    roc_curve,
+)
+
+from src.config import (
+    DEFAULT_PROCESSED_FILE,
+    FIGURES_DIR,
+    MODELS_DIR,
+    PROCESSED_DATA_DIR,
+    TABLES_DIR,
+)
+
+MODEL_FILES = {
+    "XGBoost (Class Weight)": "xgb_weighted.pkl",
+    "LightGBM (Class Weight)": "lgb_weighted.pkl",
+    "XGBoost (RUS)": "xgb_rus.pkl",
+    "LightGBM (RUS)": "lgb_rus.pkl",
+}
+
+
+def load_test_and_models():
+    data = np.load(PROCESSED_DATA_DIR / DEFAULT_PROCESSED_FILE, allow_pickle=True)
+    X_test = data["X_test"]
+    y_test = data["y_test"]
+
+    models = {}
+    for label, filename in MODEL_FILES.items():
+        model_path = MODELS_DIR / filename
+        if model_path.exists():
+            models[label] = joblib.load(model_path)
+    return X_test, y_test, models
+
+
+def evaluate_model(model_name: str, model, X_test: np.ndarray, y_test: np.ndarray) -> dict:
+    y_pred = model.predict(X_test)
+    y_prob = model.predict_proba(X_test)[:, 1]
+
+    report = classification_report(y_test, y_pred, output_dict=True, zero_division=0)
+    roc_auc = roc_auc_score(y_test, y_prob)
+    pr_auc = average_precision_score(y_test, y_prob)
+
+    print(f"\n{'=' * 55}")
+    print(f"ĐÁNH GIÁ MÔ HÌNH: {model_name}")
+    print(f"{'=' * 55}")
+    print(classification_report(y_test, y_pred, digits=4, zero_division=0))
+    print(f"ROC-AUC Score: {roc_auc:.4f}")
+    print(f"PR-AUC Score:  {pr_auc:.4f}")
+    print("Confusion Matrix:")
+    print(confusion_matrix(y_test, y_pred))
+
+    return {
+        "Mô hình": model_name,
+        "Precision (Lớp 1)": round(report["1"]["precision"], 4),
+        "Recall (Lớp 1)": round(report["1"]["recall"], 4),
+        "F1-Score (Lớp 1)": round(report["1"]["f1-score"], 4),
+        "ROC-AUC": round(roc_auc, 4),
+        "PR-AUC": round(pr_auc, 4),
+    }
+
+
+def plot_confusion_matrix(model_name: str, model, X_test: np.ndarray, y_test: np.ndarray, save_dir: Path) -> None:
+    y_pred = model.predict(X_test)
+    cm = confusion_matrix(y_test, y_pred)
+
+    plt.figure(figsize=(6, 5))
+    sns.heatmap(
+        cm,
+        annot=True,
+        fmt="d",
+        cmap="Blues",
+        xticklabels=["Normal", "Fraud"],
+        yticklabels=["Normal", "Fraud"],
+    )
+    plt.title(f"Confusion Matrix - {model_name}", fontsize=13, fontweight="bold")
+    plt.ylabel("Thực tế")
+    plt.xlabel("Dự đoán")
+
+    safe_name = model_name.lower().replace(" ", "_").replace("(", "").replace(")", "")
+    save_path = save_dir / f"confusion_matrix_{safe_name}.png"
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"Đã lưu biểu đồ tại: {save_path}")
+
+
+def plot_roc_curve(models_dict: dict, X_test: np.ndarray, y_test: np.ndarray, save_dir: Path) -> None:
+    plt.figure(figsize=(8, 6))
+    for name, model in models_dict.items():
+        y_prob = model.predict_proba(X_test)[:, 1]
+        fpr, tpr, _ = roc_curve(y_test, y_prob)
+        auc_score = roc_auc_score(y_test, y_prob)
+        plt.plot(fpr, tpr, label=f"{name} (AUC = {auc_score:.4f})")
+
+    plt.plot([0, 1], [0, 1], "k--", label="Random Classifier")
+    plt.xlabel("False Positive Rate")
+    plt.ylabel("True Positive Rate")
+    plt.title("ROC Curve Comparison", fontsize=14, fontweight="bold")
+    plt.legend()
+    plt.grid(alpha=0.3)
+
+    save_path = save_dir / "roc_curve_comparison.png"
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"Đã lưu biểu đồ tại: {save_path}")
+
+
+def plot_pr_curve(models_dict: dict, X_test: np.ndarray, y_test: np.ndarray, save_dir: Path) -> None:
+    plt.figure(figsize=(8, 6))
+    for name, model in models_dict.items():
+        y_prob = model.predict_proba(X_test)[:, 1]
+        precision, recall, _ = precision_recall_curve(y_test, y_prob)
+        ap_score = average_precision_score(y_test, y_prob)
+        plt.plot(recall, precision, label=f"{name} (AP = {ap_score:.4f})")
+
+    plt.xlabel("Recall")
+    plt.ylabel("Precision")
+    plt.title("Precision-Recall Curve Comparison", fontsize=14, fontweight="bold")
+    plt.legend()
+    plt.grid(alpha=0.3)
+
+    save_path = save_dir / "pr_curve_comparison.png"
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"Đã lưu biểu đồ tại: {save_path}")
+
+
+def main() -> None:
+    print("Đang load dữ liệu test và các mô hình...")
+    X_test, y_test, models = load_test_and_models()
+    if not models:
+        print("Không tìm thấy file model nào trong thư mục models/. Hãy chạy src/models.py trước.")
+        return
+
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    TABLES_DIR.mkdir(parents=True, exist_ok=True)
+
+    summary_rows = []
+    for name, model in models.items():
+        summary_rows.append(evaluate_model(name, model, X_test, y_test))
+        plot_confusion_matrix(name, model, X_test, y_test, FIGURES_DIR)
+
+    plot_roc_curve(models, X_test, y_test, FIGURES_DIR)
+    plot_pr_curve(models, X_test, y_test, FIGURES_DIR)
+
+    df_comparison = pd.DataFrame(summary_rows)
+    print("\n" + "=" * 55)
+    print("BẢNG SO SÁNH TỔNG HỢP (TẬP TEST)")
+    print("=" * 55)
+    print(df_comparison.to_string(index=False))
+
+    table_path = TABLES_DIR / "model_comparison.csv"
+    df_comparison.to_csv(table_path, index=False)
+    print(f"\nĐã lưu bảng so sánh tại: {table_path}")
+
+
+if __name__ == "__main__":
+    main()
