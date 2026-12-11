@@ -7,7 +7,7 @@
   - src.models         : 4 mô hình đã train (XGBoost/LightGBM x Class Weight/RUS)
   - src.evaluation     : MODEL_FILES, bảng model_comparison.csv và các biểu đồ
 
-Chạy:  streamlit run app.py   
+Chạy:  streamlit run App/app.py   
 """
 import sys
 from pathlib import Path
