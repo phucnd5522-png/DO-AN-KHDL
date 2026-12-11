@@ -93,11 +93,12 @@ st.markdown(
     [data-testid="stSidebar"] [role="radiogroup"] label {
         border-radius: 10px;
         padding: 0.45rem 0.65rem;
-        transition: background 150ms ease;
+        transition: background 150ms ease, transform 180ms ease;
     }
 
     [data-testid="stSidebar"] [role="radiogroup"] label:hover {
         background: rgba(255, 255, 255, 0.1);
+        transform: translateX(8px);
     }
 
     [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
