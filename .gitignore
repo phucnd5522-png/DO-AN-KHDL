@@ -1,1 +1,6 @@
-/data/raw/ieee-fraud-detection.zip
+/data/raw/*
+!/data/raw/.gitkeep
+/data/processed/*.npz
+__pycache__/
+*.py[cod]
+.translate_notebook_temp.py

@@ -1,16 +1,21 @@
 # IEEE-CIS Fraud Detection
 
-This project trains a single LightGBM classifier on the IEEE-CIS Fraud Detection dataset. The default raw input is `data/raw/ieee-fraud-detection.zip`, containing `train_transaction.csv` and `train_identity.csv`.
+This project compares a full LightGBM fraud model with a smaller model limited to features that are easier to explain. The default input is `data/raw/train_transaction.csv`; a matching `train_identity.csv` in the same directory is joined automatically.
+
+## Data access
+
+The IEEE-CIS competition data is not included in this repository. Download it from the [Kaggle competition](https://www.kaggle.com/competitions/ieee-fraud-detection/data), follow its current rules, and place the labeled transaction CSV and its optional identity CSV in `data/raw/`. The directory is ignored by Git to avoid redistributing competition data.
 
 ## Pipeline
 
-1. Join the labeled transaction and identity tables on `TransactionID`.
-2. Keep transaction and identity features, add relative transaction day/hour, preserve numeric missing values for LightGBM's native missing-value handling, and ordinal-encode categorical features. Fit categorical encoding only on the training split.
-3. Split chronologically on `TransactionDT`, keeping equal timestamps in the same split.
-4. Train LightGBM with `scale_pos_weight` on the original imbalanced training set; no undersampling or duplicate model runs.
-5. Evaluate the held-out labeled data with fraud-class precision/recall/F1, ROC-AUC, and PR-AUC.
+1. Join labeled transaction and identity records on `TransactionID`.
+2. Add relative day/hour features and prior-only card history (transaction count and average amount). Same-timestamp records do not contribute to one another's history.
+3. Split chronologically into train (60%), validation (20%), and test (20%), keeping equal timestamps together. Fit categorical encoding on train only.
+4. Train full and explainable LightGBM models with up to 1,000 trees and validation early stopping. The explainable model uses `TransactionAmt`, `ProductCD`, time fields, and prior card history; it excludes opaque identifiers and anonymized Vesta features.
+5. Set each model's alert cutoff from validation scores so no validation day exceeds the review capacity of 100 cases. Change `REVIEW_CAPACITY_PER_DAY` in `src/models.py` to use another capacity. The reported test metrics use this validation-selected cutoff; actual alert volume can vary with data drift, and test data is never used to choose the cutoff.
+6. Report test precision, recall, F1, ROC-AUC, and PR-AUC for both models. The inference page also shows per-transaction LightGBM feature contributions.
 
-The official `test_transaction.csv` and `test_identity.csv` do not contain labels, so model evaluation uses the chronological holdout from the labeled training set. The Streamlit inference page accepts these test CSVs and exports fraud probabilities.
+The official `test_transaction.csv` and `test_identity.csv` do not contain labels, so evaluation uses the chronological test holdout from the labeled training set. When inference uploads contain only a later period, card history starts with the first uploaded transaction; provide earlier history in the same upload when available.
 
 ## Run
 
@@ -23,4 +28,4 @@ python -m src.evaluation
 python -m streamlit run APP/app.py
 ```
 
-Artifacts are written to `data/processed/`, `models/`, and `results/`. Place the IEEE-CIS ZIP archive in `data/raw/` or pass a different labeled IEEE-CIS transaction CSV path to `python -m src.preprocessing`; for extracted files, the matching `train_identity.csv` is loaded from the same directory or can be specified with `--identity-path`.
+Artifacts are written to `data/processed/`, `models/`, and `results/`. To use another labeled transaction CSV, pass its path to `python -m src.preprocessing`; the matching identity CSV is loaded from the same directory or can be specified with `--identity-path`.

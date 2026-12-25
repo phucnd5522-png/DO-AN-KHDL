@@ -17,6 +17,7 @@ if not __package__:
 from src.preprocessing import (
     _read_ieee_cis_archive,
     build_feature_dataframe,
+    prepare_inference_features,
     preprocess,
     split_by_time,
 )
@@ -35,19 +36,117 @@ class IEEEPreprocessingTests(unittest.TestCase):
                 "isFraud": [value % 7 == 0 for value in range(20)],
             }
         )
+        identity = pd.DataFrame(
+            {
+                "TransactionID": range(20),
+                "DeviceType": ["mobile" if value % 2 else "desktop" for value in range(20)],
+                "id_01": [str(value % 3) for value in range(20)],
+            }
+        )
 
         with redirect_stdout(StringIO()):
-            preprocessor, X_train, X_test, y_train, y_test = preprocess(df)
+            (
+                preprocessor,
+                X_train,
+                X_validation,
+                X_test,
+                y_train,
+                y_validation,
+                y_test,
+                _,
+                _,
+            ) = preprocess(df.merge(identity, on="TransactionID", validate="one_to_one"))
 
-        self.assertEqual(len(y_train), 16)
+        self.assertEqual(len(y_train), 12)
+        self.assertEqual(len(y_validation), 4)
         self.assertEqual(len(y_test), 4)
-        self.assertEqual(int(y_train.index[-1]), 15)
         self.assertFalse(np.isinf(X_train).any())
+        self.assertFalse(np.isinf(X_validation).any())
         self.assertFalse(np.isinf(X_test).any())
+        self.assertEqual(X_train.shape[1], X_validation.shape[1])
         self.assertEqual(X_train.shape[1], X_test.shape[1])
-        self.assertEqual(X_train.shape[1], len(preprocessor.feature_names_in_))
-        self.assertEqual(preprocessor.feature_names_in_[0], "TransactionDT")
-        self.assertEqual(int(y_train.sum() + y_test.sum()), 3)
+        self.assertEqual(X_train.shape[1], len(preprocessor.get_feature_names_out()))
+        self.assertEqual(int(y_train.sum() + y_validation.sum() + y_test.sum()), 3)
+
+    def test_inference_handles_missing_identity_and_blank_text_columns(self):
+        transactions = pd.DataFrame(
+            {
+                "TransactionID": range(20),
+                "TransactionDT": range(86_400, 86_420),
+                "TransactionAmt": [float(value + 1) for value in range(20)],
+                "ProductCD": ["A"] * 20,
+                "card1": [1000 + value % 3 for value in range(20)],
+                "isFraud": [value % 7 == 0 for value in range(20)],
+            }
+        )
+        identity = pd.DataFrame(
+            {
+                "TransactionID": range(20),
+                "DeviceType": ["mobile" if value % 2 else "desktop" for value in range(20)],
+                "id_01": [str(value % 3) for value in range(20)],
+            }
+        )
+        with redirect_stdout(StringIO()):
+            preprocessor = preprocess(transactions.merge(identity, on="TransactionID"))[0]
+
+        inference_transactions = transactions.drop(columns="isFraud").iloc[:3].copy()
+        features_without_identity, transformed_without_identity = prepare_inference_features(
+            inference_transactions,
+            None,
+            preprocessor,
+        )
+        self.assertEqual(transformed_without_identity.shape[0], 3)
+        self.assertTrue(features_without_identity["DeviceType"].isna().all())
+
+        aliased_identity = pd.DataFrame(
+            {
+                "TransactionID": inference_transactions["TransactionID"],
+                "DeviceType": ["mobile"] * 3,
+                "id-01": ["0", "1", "2"],
+            }
+        )
+        aliased_features, _ = prepare_inference_features(
+            inference_transactions,
+            aliased_identity,
+            preprocessor,
+        )
+        self.assertEqual(aliased_features["id_01"].tolist(), ["0", "1", "2"])
+
+        blank_identity = aliased_identity.copy()
+        blank_identity["DeviceType"] = np.nan
+        blank_identity["id-01"] = np.nan
+        _, transformed_with_blank_text = prepare_inference_features(
+            inference_transactions,
+            blank_identity,
+            preprocessor,
+        )
+        self.assertEqual(transformed_with_blank_text.shape, transformed_without_identity.shape)
+
+    def test_inference_rejects_missing_core_transaction_columns(self):
+        transactions = pd.DataFrame(
+            {"TransactionID": [1], "TransactionDT": [100], "ProductCD": ["W"]}
+        )
+
+        with self.assertRaisesRegex(ValueError, "TransactionAmt"):
+            prepare_inference_features(transactions, None, preprocessor=None)
+
+    def test_card_history_uses_only_strictly_earlier_timestamps(self):
+        df = pd.DataFrame(
+            {
+                "TransactionID": [1, 2, 3, 4],
+                "TransactionDT": [2, 1, 1, 3],
+                "TransactionAmt": [30.0, 10.0, 20.0, 40.0],
+                "ProductCD": ["W"] * 4,
+                "card1": [100] * 4,
+            }
+        )
+
+        features = build_feature_dataframe(df)
+
+        self.assertEqual(features["card1_prior_txn_count"].tolist(), [2, 0, 0, 3])
+        self.assertTrue(features.loc[1:2, "card1_prior_avg_amount"].isna().all())
+        self.assertEqual(features.loc[0, "card1_prior_avg_amount"], 15.0)
+        self.assertEqual(features.loc[3, "card1_prior_avg_amount"], 20.0)
 
     def test_ieee_features_drop_id_and_add_relative_time_fields(self):
         df = pd.DataFrame(
@@ -82,11 +181,22 @@ class IEEEPreprocessingTests(unittest.TestCase):
             }
         )
 
-        cut_time, X_train, X_test, _, _ = split_by_time(df, train_ratio=0.6)
+        (
+            train_cut_time,
+            validation_cut_time,
+            X_train,
+            X_validation,
+            X_test,
+            _,
+            _,
+            _,
+        ) = split_by_time(df, train_ratio=0.6, validation_ratio=0.2)
 
-        self.assertEqual(cut_time, 4)
+        self.assertEqual(train_cut_time, 4)
+        self.assertEqual(validation_cut_time, 5)
         self.assertEqual(set(X_train["TransactionDT"]), {1, 2, 3})
-        self.assertEqual(set(X_test["TransactionDT"]), {4, 5})
+        self.assertEqual(set(X_validation["TransactionDT"]), {4})
+        self.assertEqual(set(X_test["TransactionDT"]), {5})
 
     def test_archive_loader_joins_identity_rows(self):
         transactions = pd.DataFrame(

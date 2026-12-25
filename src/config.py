@@ -15,6 +15,6 @@ FIGURES_DIR = RESULTS_DIR / "figures"
 TABLES_DIR = RESULTS_DIR / "tables"
 
 # Tên file mặc định
-DEFAULT_RAW_FILE = "ieee-fraud-detection.zip"
+DEFAULT_RAW_FILE = "train_transaction.csv"
 DEFAULT_PROCESSED_FILE = "ieee_cis_processed.npz"
 PREPROCESSOR_FILE = "ieee_cis_preprocessor.joblib"

@@ -1,0 +1,7 @@
+{
+  "review_capacity_per_day": 100,
+  "thresholds": {
+    "LightGBM (Full Features)": 0.6780345253263226,
+    "LightGBM (Explainable Features)": 0.19676459746012956
+  }
+}

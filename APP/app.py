@@ -3,11 +3,12 @@
 Đồng bộ với các module trong src/:
   - src.config         : đường dẫn dữ liệu, mô hình, kết quả
   - src.preprocessing  : hợp nhất IEEE-CIS và tạo đặc trưng
-  - src.models         : mô hình LightGBM có trọng số lớp
+  - src.models         : huấn luyện hai mô hình LightGBM và hiệu chỉnh ngưỡng cảnh báo
   - src.evaluation     : bảng chỉ số và biểu đồ đánh giá
 
 Chạy:  streamlit run app.py   
 """
+import json
 import sys
 from pathlib import Path
 from zipfile import ZipFile
@@ -47,7 +48,8 @@ from src.evaluation import (  # noqa: E402
     PR_CURVE_FILE,
     ROC_CURVE_FILE,
 )
-from src.preprocessing import build_feature_dataframe  # noqa: E402
+from src.models import ALERT_THRESHOLDS_FILE, EXPLAINABLE_FEATURES  # noqa: E402
+from src.preprocessing import prepare_inference_features  # noqa: E402
 
 st.set_page_config(page_title="IEEE-CIS Fraud Detection", page_icon="🛡️", layout="wide")
 
@@ -241,6 +243,17 @@ def load_preprocessor():
         return None, f"Lỗi load preprocessor: {exc}"
 
 
+@st.cache_data
+def load_alert_thresholds():
+    path = MODELS_DIR / ALERT_THRESHOLDS_FILE
+    if not path.exists():
+        return None, f"Không thấy {path}. Hãy chạy src/models.py để chọn ngưỡng từ tập validation."
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), None
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"Không thể đọc cấu hình ngưỡng cảnh báo: {exc}"
+
+
 @st.cache_data(show_spinner=False)
 def compute_eda_summary():
     """Read only summary columns so the raw dataset is not retained in app memory."""
@@ -300,58 +313,122 @@ def compute_eda_summary():
 # ==========================================
 # 2. BATCH PREDICTION
 # ==========================================
-def page_ieee_inference(models: dict, preprocessor) -> None:
+def page_ieee_inference(models: dict, preprocessor, threshold_config: dict) -> None:
     st.title("🤖 Dự đoán giao dịch IEEE-CIS")
     st.markdown(
         "Tải lên file giao dịch IEEE-CIS (`test_transaction.csv` hoặc cùng định dạng). "
-        "Có thể tải thêm file identity tương ứng để dùng các đặc trưng thiết bị."
+        "Có thể tải thêm file identity tương ứng để dùng các đặc trưng thiết bị. "
+        "Ngưỡng gợi ý được chọn trên tập validation để không vượt quá "
+        f"{threshold_config['review_capacity_per_day']} cảnh báo/ngày ở tập đó; "
+        "số cảnh báo thực tế còn tùy thuộc dữ liệu tải lên."
     )
     with st.form("ieee_inference_form"):
         transaction_file = st.file_uploader("Transaction CSV", type="csv", key="ieee_transactions")
         identity_file = st.file_uploader("Identity CSV (không bắt buộc)", type="csv", key="ieee_identity")
         main_model = st.selectbox("Mô hình", list(models.keys()))
-        threshold = st.slider("Ngưỡng cảnh báo gian lận", 0.05, 0.95, 0.50, 0.05)
+        default_threshold = float(threshold_config["thresholds"][main_model])
+        threshold = st.number_input(
+            "Ngưỡng cảnh báo gian lận",
+            min_value=0.0,
+            max_value=max(1.0, default_threshold),
+            value=default_threshold,
+            step=0.001,
+        )
         submitted = st.form_submit_button("Chấm điểm giao dịch")
 
-    if not submitted or transaction_file is None:
-        return
-    try:
-        transactions = pd.read_csv(transaction_file, low_memory=False)
-        identity = pd.read_csv(identity_file, low_memory=False) if identity_file is not None else None
-        # Chuẩn hóa tên cột identity trước khi tạo các đặc trưng.
-        if identity is not None:
-            identity = identity.rename(columns=lambda c: c.replace("id-", "id_"))
+    if submitted:
+        if transaction_file is None:
+            st.error("Vui lòng tải lên file transaction CSV.")
+        else:
+            try:
+                transactions = pd.read_csv(transaction_file, low_memory=False)
+                identity = pd.read_csv(identity_file, low_memory=False) if identity_file is not None else None
+                features, X = prepare_inference_features(transactions, identity, preprocessor)
+                feature_names = preprocessor.get_feature_names_out().astype(str)
+                explainable_indices = np.flatnonzero(np.isin(feature_names, EXPLAINABLE_FEATURES))
+                probabilities = {
+                    name: model.predict_proba(
+                        X[:, explainable_indices]
+                        if name == "LightGBM (Explainable Features)"
+                        else X
+                    )[:, 1]
+                    for name, model in models.items()
+                }
+                results = pd.DataFrame(
+                    {"TransactionID": transactions["TransactionID"].to_numpy()}
+                )
+                for name, values in probabilities.items():
+                    results[f"{name} · P(fraud)"] = values
+                results["Ngưỡng cảnh báo"] = threshold
+                main_scores = probabilities[main_model]
+                results["Kết luận"] = np.where(
+                    main_scores >= threshold,
+                    "Nghi gian lận",
+                    "Bình thường",
+                )
 
-        features = build_feature_dataframe(transactions, identity)
-        features = features.drop(columns=["isFraud"], errors="ignore")
-        features = features.reindex(columns=preprocessor.feature_names_in_)
-        # Đồng bộ kiểu dữ liệu các cột phân loại dạng văn bản với bộ mã hóa.
-        encoder = preprocessor.named_transformers_["categorical"]
-        text_cols = [
-            c
-            for c, known in zip(preprocessor.transformers_[1][2], encoder.categories_)
-            if known.dtype == object
-        ]
-        features[text_cols] = features[text_cols].astype(object)
-        X = preprocessor.transform(features)
-        probabilities = {
-            name: model.predict_proba(X)[:, 1]
-            for name, model in models.items()
-        }
-    except Exception as exc:  # noqa: BLE001
-        st.error(f"Không thể xử lý dữ liệu IEEE-CIS: {exc}")
-        return
+                explanation = None
+                flagged_indices = np.flatnonzero(main_scores >= threshold)
+                if flagged_indices.size:
+                    selected_index = flagged_indices[np.argmax(main_scores[flagged_indices])]
+                    selected_model = models[main_model]
+                    selected_X = (
+                        X[:, explainable_indices]
+                        if main_model == "LightGBM (Explainable Features)"
+                        else X
+                    )
+                    selected_feature_names = (
+                        feature_names[explainable_indices]
+                        if main_model == "LightGBM (Explainable Features)"
+                        else feature_names
+                    )
+                    contributions = selected_model.predict(
+                        selected_X[[selected_index]],
+                        pred_contrib=True,
+                    )[0, :-1]
+                    important_indices = np.argsort(np.abs(contributions))[::-1][:10]
+                    explanation = pd.DataFrame(
+                        {
+                            "Đặc trưng": selected_feature_names[important_indices],
+                            "Giá trị": features.iloc[selected_index]
+                            .reindex(selected_feature_names[important_indices])
+                            .to_numpy(),
+                            "Đóng góp log-odds": contributions[important_indices],
+                            "Tác động": np.where(
+                                contributions[important_indices] >= 0,
+                                "Tăng rủi ro",
+                                "Giảm rủi ro",
+                            ),
+                        }
+                    )
+                st.session_state["ieee_cis_prediction"] = {
+                    "results": results,
+                    "explanation": explanation,
+                    "model": main_model,
+                    "threshold": threshold,
+                }
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Không thể xử lý dữ liệu IEEE-CIS: {exc}")
+                return
 
-    results = pd.DataFrame({"TransactionID": transactions.get("TransactionID", pd.RangeIndex(len(transactions)))})
-    for name, values in probabilities.items():
-        results[f"{name} · P(fraud)"] = values
-    results["Kết luận"] = np.where(
-        results[f"{main_model} · P(fraud)"] >= threshold,
-        "Nghi gian lận",
-        "Bình thường",
-    )
+    prediction = st.session_state.get("ieee_cis_prediction")
+    if prediction is None:
+        return
+    results = prediction["results"]
+    explanation = prediction["explanation"]
     st.metric("Số giao dịch đã chấm điểm", f"{len(results):,}")
+    st.metric("Số cảnh báo", f"{int((results['Kết luận'] == 'Nghi gian lận').sum()):,}")
+    st.caption(
+        f"Mô hình: {prediction['model']} · Ngưỡng đã dùng: {prediction['threshold']:.6f}"
+    )
     st.dataframe(results.head(1_000), hide_index=True)
+    if explanation is not None:
+        st.markdown("**Các đặc trưng đóng góp nhiều nhất vào điểm số**")
+        st.caption(
+            "Giải thích giao dịch bị gắn cờ có xác suất cao nhất. Đóng góp log-odds mô tả ảnh hưởng "
+            "của từng đặc trưng lên điểm LightGBM, không chứng minh quan hệ nhân quả."
+        )
+        st.dataframe(explanation, hide_index=True)
     st.download_button(
         "Tải kết quả CSV",
         results.to_csv(index=False).encode("utf-8"),
@@ -468,20 +545,23 @@ def page_data_visualization():
 def page_inference():
     models, errors = load_models()
     preprocessor, prep_error = load_preprocessor()
+    threshold_config, threshold_error = load_alert_thresholds()
 
     for label, message in errors.items():
         st.warning(f"{label}: {message}. Hãy chạy src/models.py để train mô hình.")
     if prep_error:
         st.error(prep_error)
-    if models and preprocessor is not None:
-        page_ieee_inference(models, preprocessor)
+    if threshold_error:
+        st.error(threshold_error)
+    if models and preprocessor is not None and threshold_config is not None:
+        page_ieee_inference(models, preprocessor, threshold_config)
 
 
 def page_model_evaluation():
     st.title("📈 Đánh Giá LightGBM")
     st.markdown(
         "Kết quả trên **tập Test** (các giao dịch sau mốc `TransactionDT`), đọc từ file do `src/evaluation.py` tạo ra. "
-        "Cột *Lớp 1* là lớp gian lận."
+        "Cột *Lớp 1* là lớp gian lận. Ngưỡng cảnh báo được chọn trên validation, không tối ưu trên tập Test."
     )
 
     table_path = TABLES_DIR / METRICS_FILE

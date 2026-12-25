@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import sys
 
@@ -27,9 +28,14 @@ from src.config import (
     PROCESSED_DATA_DIR,
     TABLES_DIR,
 )
+from src.models import (
+    ALERT_THRESHOLDS_FILE,
+    EXPLAINABLE_FEATURES,
+)
 
 MODEL_FILES = {
-    "LightGBM (Class Weight)": "lightgbm_ieee_cis.pkl",
+    "LightGBM (Full Features)": "lightgbm_ieee_cis.pkl",
+    "LightGBM (Explainable Features)": "lightgbm_explainable_ieee_cis.pkl",
 }
 METRICS_FILE = "ieee_cis_metrics.csv"
 ROC_CURVE_FILE = "ieee_cis_roc_curve.png"
@@ -38,21 +44,37 @@ CONFUSION_MATRIX_PREFIX = "ieee_cis_confusion_matrix"
 
 
 def load_test_and_models():
-    data = np.load(PROCESSED_DATA_DIR / DEFAULT_PROCESSED_FILE, allow_pickle=True)
-    X_test = data["X_test"]
-    y_test = data["y_test"]
+    with np.load(PROCESSED_DATA_DIR / DEFAULT_PROCESSED_FILE, allow_pickle=False) as data:
+        X_test = data["X_test"]
+        y_test = data["y_test"]
+        feature_names = data["feature_names"].astype(str)
 
     models = {}
     for label, filename in MODEL_FILES.items():
         model_path = MODELS_DIR / filename
         if model_path.exists():
             models[label] = joblib.load(model_path)
-    return X_test, y_test, models
+    thresholds_path = MODELS_DIR / ALERT_THRESHOLDS_FILE
+    if models and not thresholds_path.exists():
+        raise FileNotFoundError(
+            f"Missing validation thresholds at {thresholds_path}; rerun python -m src.models."
+        )
+    thresholds = {}
+    if thresholds_path.exists():
+        thresholds = json.loads(thresholds_path.read_text(encoding="utf-8"))["thresholds"]
+    return X_test, y_test, models, thresholds, feature_names
 
 
-def evaluate_model(model_name: str, model, X_test: np.ndarray, y_test: np.ndarray) -> dict:
-    y_pred = model.predict(X_test)
+def evaluate_model(
+    model_name: str,
+    model,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    threshold: float,
+    review_capacity_per_day: int,
+) -> dict:
     y_prob = model.predict_proba(X_test)[:, 1]
+    y_pred = (y_prob >= threshold).astype(np.int8)
 
     report = classification_report(y_test, y_pred, output_dict=True, zero_division=0)
     roc_auc = roc_auc_score(y_test, y_prob)
@@ -74,11 +96,21 @@ def evaluate_model(model_name: str, model, X_test: np.ndarray, y_test: np.ndarra
         "F1-Score (Lớp 1)": round(report["1"]["f1-score"], 4),
         "ROC-AUC": round(roc_auc, 4),
         "PR-AUC": round(pr_auc, 4),
+        "Ngưỡng cảnh báo": round(threshold, 6),
+        "Số cảnh báo": int(y_pred.sum()),
+        "Sức chứa xem xét/ngày": review_capacity_per_day,
     }
 
 
-def plot_confusion_matrix(model_name: str, model, X_test: np.ndarray, y_test: np.ndarray, save_dir: Path) -> None:
-    y_pred = model.predict(X_test)
+def plot_confusion_matrix(
+    model_name: str,
+    model,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    threshold: float,
+    save_dir: Path,
+) -> None:
+    y_pred = (model.predict_proba(X_test)[:, 1] >= threshold).astype(np.int8)
     cm = confusion_matrix(y_test, y_pred)
 
     plt.figure(figsize=(6, 5))
@@ -101,10 +133,19 @@ def plot_confusion_matrix(model_name: str, model, X_test: np.ndarray, y_test: np
     print(f"Đã lưu biểu đồ tại: {save_path}")
 
 
-def plot_roc_curve(models_dict: dict, X_test: np.ndarray, y_test: np.ndarray, save_dir: Path) -> None:
+def plot_roc_curve(
+    models_dict: dict,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    save_dir: Path,
+    feature_names: np.ndarray,
+) -> None:
     plt.figure(figsize=(8, 6))
     for name, model in models_dict.items():
-        y_prob = model.predict_proba(X_test)[:, 1]
+        model_X_test = X_test
+        if name == "LightGBM (Explainable Features)":
+            model_X_test = X_test[:, np.isin(feature_names, EXPLAINABLE_FEATURES)]
+        y_prob = model.predict_proba(model_X_test)[:, 1]
         fpr, tpr, _ = roc_curve(y_test, y_prob)
         auc_score = roc_auc_score(y_test, y_prob)
         plt.plot(fpr, tpr, label=f"{name} (AUC = {auc_score:.4f})")
@@ -122,10 +163,19 @@ def plot_roc_curve(models_dict: dict, X_test: np.ndarray, y_test: np.ndarray, sa
     print(f"Đã lưu biểu đồ tại: {save_path}")
 
 
-def plot_pr_curve(models_dict: dict, X_test: np.ndarray, y_test: np.ndarray, save_dir: Path) -> None:
+def plot_pr_curve(
+    models_dict: dict,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    save_dir: Path,
+    feature_names: np.ndarray,
+) -> None:
     plt.figure(figsize=(8, 6))
     for name, model in models_dict.items():
-        y_prob = model.predict_proba(X_test)[:, 1]
+        model_X_test = X_test
+        if name == "LightGBM (Explainable Features)":
+            model_X_test = X_test[:, np.isin(feature_names, EXPLAINABLE_FEATURES)]
+        y_prob = model.predict_proba(model_X_test)[:, 1]
         precision, recall, _ = precision_recall_curve(y_test, y_prob)
         ap_score = average_precision_score(y_test, y_prob)
         plt.plot(recall, precision, label=f"{name} (AP = {ap_score:.4f})")
@@ -144,21 +194,38 @@ def plot_pr_curve(models_dict: dict, X_test: np.ndarray, y_test: np.ndarray, sav
 
 def main() -> None:
     print("Đang load dữ liệu test và các mô hình...")
-    X_test, y_test, models = load_test_and_models()
+    X_test, y_test, models, thresholds, feature_names = load_test_and_models()
     if not models:
         print("Không tìm thấy file model nào trong thư mục models/. Hãy chạy src/models.py trước.")
         return
 
+    threshold_config = json.loads(
+        (MODELS_DIR / ALERT_THRESHOLDS_FILE).read_text(encoding="utf-8")
+    )
+    review_capacity_per_day = int(threshold_config["review_capacity_per_day"])
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
     TABLES_DIR.mkdir(parents=True, exist_ok=True)
 
     summary_rows = []
     for name, model in models.items():
-        summary_rows.append(evaluate_model(name, model, X_test, y_test))
-        plot_confusion_matrix(name, model, X_test, y_test, FIGURES_DIR)
+        threshold = float(thresholds[name])
+        model_X_test = X_test
+        if name == "LightGBM (Explainable Features)":
+            model_X_test = X_test[:, np.isin(feature_names, EXPLAINABLE_FEATURES)]
+        summary_rows.append(
+            evaluate_model(
+                name,
+                model,
+                model_X_test,
+                y_test,
+                threshold,
+                review_capacity_per_day,
+            )
+        )
+        plot_confusion_matrix(name, model, model_X_test, y_test, threshold, FIGURES_DIR)
 
-    plot_roc_curve(models, X_test, y_test, FIGURES_DIR)
-    plot_pr_curve(models, X_test, y_test, FIGURES_DIR)
+    plot_roc_curve(models, X_test, y_test, FIGURES_DIR, feature_names)
+    plot_pr_curve(models, X_test, y_test, FIGURES_DIR, feature_names)
 
     df_comparison = pd.DataFrame(summary_rows)
     print("\n" + "=" * 55)
