@@ -1,16 +1,16 @@
-"""Ứng dụng demo Phát hiện gian lận giao dịch PaySim (Streamlit).
+"""IEEE-CIS fraud detection dashboard.
 
 Đồng bộ với các module trong src/:
   - src.config         : đường dẫn dữ liệu, mô hình, kết quả
-  - src.preprocessing  : build_feature_dataframe (lọc TRANSFER/CASH_OUT, tạo đặc trưng),
-                         preprocessor đã lưu (scale amount, hour_of_day)
-  - src.models         : 4 mô hình đã train (XGBoost/LightGBM x Class Weight/RUS)
-  - src.evaluation     : MODEL_FILES, bảng model_comparison.csv và các biểu đồ
+  - src.preprocessing  : hợp nhất IEEE-CIS và tạo đặc trưng
+  - src.models         : mô hình LightGBM có trọng số lớp
+  - src.evaluation     : bảng chỉ số và biểu đồ đánh giá
 
 Chạy:  streamlit run app.py   
 """
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 import joblib
 import matplotlib.pyplot as plt
@@ -40,10 +40,16 @@ from src.config import (  # noqa: E402
     RAW_DATA_DIR,
     TABLES_DIR,
 )
-from src.evaluation import MODEL_FILES  # noqa: E402
-from src.preprocessing import ALLOWED_TYPES, build_feature_dataframe  # noqa: E402
+from src.evaluation import (  # noqa: E402
+    CONFUSION_MATRIX_PREFIX,
+    METRICS_FILE,
+    MODEL_FILES,
+    PR_CURVE_FILE,
+    ROC_CURVE_FILE,
+)
+from src.preprocessing import build_feature_dataframe  # noqa: E402
 
-st.set_page_config(page_title="PaySim Fraud Detection", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="IEEE-CIS Fraud Detection", page_icon="🛡️", layout="wide")
 
 COLOR_NORMAL = "#2b5c8f"
 COLOR_FRAUD = "#d9534f"
@@ -152,7 +158,7 @@ st.markdown(
         font-weight: 600;
     }
 
-    .paysim-hero {
+    .fraud-hero {
         background: linear-gradient(120deg, #10243d 0%, #174c77 68%, #167a78 100%);
         border: 1px solid rgba(255, 255, 255, 0.14);
         border-radius: 22px;
@@ -162,7 +168,7 @@ st.markdown(
         padding: 1.8rem 2rem;
     }
 
-    .paysim-hero .eyebrow {
+    .fraud-hero .eyebrow {
         color: #b7d9f4;
         font-size: 0.76rem;
         font-weight: 700;
@@ -171,14 +177,14 @@ st.markdown(
         text-transform: uppercase;
     }
 
-    .paysim-hero h1 {
+    .fraud-hero h1 {
         color: #ffffff;
         font-size: clamp(1.8rem, 3.2vw, 2.6rem) !important;
         line-height: 1.18;
         margin: 0 0 0.65rem;
     }
 
-    .paysim-hero p {
+    .fraud-hero p {
         color: #e2edf8;
         font-size: 1.02rem;
         margin: 0;
@@ -194,7 +200,7 @@ st.markdown(
             font-size: 1.75rem !important;
         }
 
-        .paysim-hero {
+        .fraud-hero {
             border-radius: 16px;
             padding: 1.35rem;
         }
@@ -204,35 +210,6 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
-
-# Giá trị mặc định / ví dụ cho form dự đoán
-DEFAULT_INPUT = {
-    "in_step": 12,
-    "in_type": "CASH_OUT",
-    "in_amount": 5000.0,
-    "in_old_org": 20000.0,
-    "in_new_org": 15000.0,
-    "in_old_dest": 100000.0,
-    "in_new_dest": 105000.0,
-}
-EXAMPLES = {
-    "normal": DEFAULT_INPUT,
-    # Mô thức hay gặp ở gian lận PaySim: rút sạch tài khoản gốc, tài khoản đích không ghi nhận số dư
-    "suspicious": {
-        "in_step": 3,
-        "in_type": "TRANSFER",
-        "in_amount": 250000.0,
-        "in_old_org": 250000.0,
-        "in_new_org": 0.0,
-        "in_old_dest": 0.0,
-        "in_new_dest": 0.0,
-    },
-}
-
-
-def set_example(name: str) -> None:
-    st.session_state.update(EXAMPLES[name])
-
 
 # ==========================================
 # 1. LOAD MÔ HÌNH, PREPROCESSOR, DỮ LIỆU EDA
@@ -266,42 +243,52 @@ def load_preprocessor():
 
 @st.cache_data(show_spinner=False)
 def compute_eda_summary():
-    """Đọc 4 cột của file raw và tính sẵn các bảng tổng hợp nhỏ (tránh giữ 6 triệu dòng trong RAM)."""
+    """Read only summary columns so the raw dataset is not retained in app memory."""
     path = RAW_DATA_DIR / DEFAULT_RAW_FILE
     if not path.exists():
         return None
 
-    df = pd.read_csv(
-        path,
-        usecols=["step", "type", "amount", "isFraud"],
-        dtype={"step": "int16", "type": "category", "amount": "float32", "isFraud": "int8"},
-    )
+    if path.suffix.lower() == ".zip":
+        with ZipFile(path) as archive:
+            with archive.open("train_transaction.csv") as transaction_file:
+                df = pd.read_csv(
+                    transaction_file,
+                    usecols=["TransactionDT", "ProductCD", "TransactionAmt", "isFraud"],
+                    dtype={"TransactionDT": "int32", "ProductCD": "category", "TransactionAmt": "float32", "isFraud": "int8"},
+                )
+    else:
+        df = pd.read_csv(
+            path,
+            usecols=["TransactionDT", "ProductCD", "TransactionAmt", "isFraud"],
+            dtype={"TransactionDT": "int32", "ProductCD": "category", "TransactionAmt": "float32", "isFraud": "int8"},
+        )
+
+    df["step"] = df["TransactionDT"] // 86_400
+    df["type"] = df["ProductCD"]
+    df["amount"] = df["TransactionAmt"]
 
     by_type = df.groupby("type", observed=True)["isFraud"].agg(total="size", fraud="sum").reset_index()
     by_type["type"] = by_type["type"].astype(str)
     by_type["fraud_rate_pct"] = by_type["fraud"] / by_type["total"] * 100
 
-    sub = df[df["type"].isin(ALLOWED_TYPES)]
-    # Cùng cách tính mốc cắt với src.preprocessing.split_by_time
-    steps_sorted = np.sort(sub["step"].to_numpy())
-    cut_step = int(steps_sorted[int(len(sub) * 0.8)])
+    sorted_times = np.sort(df["TransactionDT"].to_numpy())
+    cut_time = int(sorted_times[int(len(sorted_times) * 0.8)])
+    cut_step = cut_time // 86_400
 
-    hour = sub["step"].astype("int32") % 24
-    by_hour = sub.assign(hour=hour).groupby("hour")["isFraud"].agg(total="size", fraud="sum").reset_index()
+    hour = (df["TransactionDT"] % 86_400) // 3_600
+    by_hour = df.assign(hour=hour).groupby("hour")["isFraud"].agg(total="size", fraud="sum").reset_index()
     by_hour["fraud_rate_pct"] = by_hour["fraud"] / by_hour["total"] * 100
 
     all_steps = range(int(df["step"].min()), int(df["step"].max()) + 1)
-    fraud_by_step = sub[sub["isFraud"] == 1].groupby("step").size().reindex(all_steps, fill_value=0)
+    fraud_by_step = df[df["isFraud"] == 1].groupby("step").size().reindex(all_steps, fill_value=0)
 
-    fraud_rows = sub[sub["isFraud"] == 1]
-    legit_rows = sub[sub["isFraud"] == 0]
+    fraud_rows = df[df["isFraud"] == 1]
+    legit_rows = df[df["isFraud"] == 0]
     amount_sample = pd.concat([fraud_rows, legit_rows.sample(n=min(50_000, len(legit_rows)), random_state=42)])
 
     return {
         "n_total": int(len(df)),
         "n_fraud": int(df["isFraud"].sum()),
-        "n_filtered": int(len(sub)),
-        "n_filtered_fraud": int(sub["isFraud"].sum()),
         "cut_step": cut_step,
         "by_type": by_type,
         "by_hour": by_hour,
@@ -311,31 +298,54 @@ def compute_eda_summary():
 
 
 # ==========================================
-# 2. TẠO ĐẶC TRƯNG CHO DỰ ĐOÁN
+# 2. BATCH PREDICTION
 # ==========================================
-def make_feature_row(step, trans_type, amount, old_org, new_org, old_dest, new_dest) -> pd.DataFrame:
-    """Tạo 1 dòng đặc trưng bằng chính hàm của src.preprocessing (tránh lệch với lúc train).
+def page_ieee_inference(models: dict, preprocessor) -> None:
+    st.title("🤖 Dự đoán giao dịch IEEE-CIS")
+    st.markdown(
+        "Tải lên file giao dịch IEEE-CIS (`test_transaction.csv` hoặc cùng định dạng). "
+        "Có thể tải thêm file identity tương ứng để dùng các đặc trưng thiết bị."
+    )
+    with st.form("ieee_inference_form"):
+        transaction_file = st.file_uploader("Transaction CSV", type="csv", key="ieee_transactions")
+        identity_file = st.file_uploader("Identity CSV (không bắt buộc)", type="csv", key="ieee_identity")
+        main_model = st.selectbox("Mô hình", list(models.keys()))
+        threshold = st.slider("Ngưỡng cảnh báo gian lận", 0.05, 0.95, 0.50, 0.05)
+        submitted = st.form_submit_button("Chấm điểm giao dịch")
 
-    Kết quả có đúng các cột như X_train trước khi qua preprocessor:
-    type, amount, oldbalanceOrg, newbalanceOrig, oldbalanceDest, newbalanceDest,
-    errorBalanceOrig, errorBalanceDest, hour_of_day
-    """
-    raw = pd.DataFrame([{
-        "step": step,
-        "type": trans_type,
-        "amount": amount,
-        "oldbalanceOrg": old_org,
-        "newbalanceOrig": new_org,
-        "oldbalanceDest": old_dest,
-        "newbalanceDest": new_dest,
-    }])
-    feats = build_feature_dataframe(raw)
-    return feats[[c for c in feats.columns if c not in ("isFraud", "step")]]
+    if not submitted or transaction_file is None:
+        return
+    try:
+        transactions = pd.read_csv(transaction_file, low_memory=False)
+        identity = pd.read_csv(identity_file, low_memory=False) if identity_file is not None else None
+        features = build_feature_dataframe(transactions, identity)
+        features = features.drop(columns=["isFraud"], errors="ignore")
+        features = features.reindex(columns=preprocessor.feature_names_in_)
+        X = preprocessor.transform(features)
+        probabilities = {
+            name: model.predict_proba(X)[:, 1]
+            for name, model in models.items()
+        }
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"Không thể xử lý dữ liệu IEEE-CIS: {exc}")
+        return
 
-
-def predict_all(models: dict, preprocessor, features: pd.DataFrame) -> dict:
-    X = preprocessor.transform(features)
-    return {name: float(model.predict_proba(X)[0, 1]) for name, model in models.items()}
+    results = pd.DataFrame({"TransactionID": transactions.get("TransactionID", pd.RangeIndex(len(transactions)))})
+    for name, values in probabilities.items():
+        results[f"{name} · P(fraud)"] = values
+    results["Kết luận"] = np.where(
+        results[f"{main_model} · P(fraud)"] >= threshold,
+        "Nghi gian lận",
+        "Bình thường",
+    )
+    st.metric("Số giao dịch đã chấm điểm", f"{len(results):,}")
+    st.dataframe(results.head(1_000), hide_index=True)
+    st.download_button(
+        "Tải kết quả CSV",
+        results.to_csv(index=False).encode("utf-8"),
+        file_name="ieee_cis_predictions.csv",
+        mime="text/csv",
+    )
 
 
 # ==========================================
@@ -344,12 +354,12 @@ def predict_all(models: dict, preprocessor, features: pd.DataFrame) -> dict:
 def page_intro():
     st.markdown(
         """
-        <section class="paysim-hero">
-            <div class="eyebrow">PaySim · Fraud Analytics</div>
+        <section class="fraud-hero">
+            <div class="eyebrow">IEEE-CIS · Fraud Analytics</div>
             <h1>Phát hiện gian lận giao dịch</h1>
             <p>
                 Khám phá dữ liệu, đánh giá mô hình và dự đoán rủi ro giao dịch
-                trên bộ dữ liệu mô phỏng PaySim.
+                trên bộ dữ liệu IEEE-CIS.
             </p>
         </section>
         """,
@@ -367,25 +377,19 @@ def page_intro():
             delta_color="off",
         )
         c3, c4 = st.columns(2)
-        c3.metric("Sau lọc TRANSFER + CASH_OUT", f"{summary['n_filtered']:,}")
-        c4.metric(
-            "Gian lận sau lọc",
-            f"{summary['n_filtered_fraud']:,}",
-            f"{summary['n_filtered_fraud'] / summary['n_filtered']:.3%}",
-            delta_color="off",
-        )
+        c3.metric("Nhóm sản phẩm", f"{len(summary['by_type']):,}")
+        c4.metric("Tập dữ liệu", "IEEE-CIS train")
     else:
         st.warning(f"Không tìm thấy file dữ liệu: {RAW_DATA_DIR / DEFAULT_RAW_FILE}")
 
     with st.expander("Tìm hiểu quy trình xử lý dữ liệu", expanded=False):
         st.markdown(
-            f"""
-            1. **Lọc giao dịch:** chỉ giữ {', '.join(ALLOWED_TYPES)} (gian lận chỉ xuất hiện ở hai loại này).
-            2. **Đặc trưng:** `errorBalanceOrig`, `errorBalanceDest` (sai số số dư) và `hour_of_day = step % 24`;
-               bỏ các cột định danh và `isFlaggedFraud`.
-            3. **Chia Train/Test theo thời gian:** 80% step đầu để train, phần còn lại để test nhằm tránh rò rỉ dữ liệu tương lai.
-            4. **Xử lý mất cân bằng:** Class Weight hoặc Random Undersampling (RUS, tỷ lệ gian lận : bình thường = 1 : 10).
-            5. **Mô hình:** XGBoost và LightGBM, tổng cộng 4 cấu hình.
+            """
+            1. **Kết hợp dữ liệu:** ghép `train_transaction.csv` với `train_identity.csv` theo `TransactionID`.
+            2. **Đặc trưng:** dùng các thuộc tính giao dịch/thiết bị, thêm ngày và giờ tương đối,
+               mã hóa biến phân loại và điền giá trị thiếu dựa trên tập train.
+            3. **Chia Train/Test theo thời gian:** dùng `TransactionDT` để giữ các giao dịch cùng thời điểm trong cùng tập.
+            4. **Mô hình:** một LightGBM có trọng số lớp để huấn luyện nhanh trên dữ liệu bảng mất cân bằng.
             """
         )
     st.info(
@@ -399,7 +403,7 @@ def page_data_visualization():
 
     summary = compute_eda_summary()
     if summary is None:
-        st.warning(f"Không tìm thấy dữ liệu. Hãy đặt file CSV tại: {RAW_DATA_DIR / DEFAULT_RAW_FILE}")
+        st.warning(f"Không tìm thấy dữ liệu IEEE-CIS tại: {RAW_DATA_DIR / DEFAULT_RAW_FILE}")
         return
 
     tab_type, tab_amount, tab_hour, tab_time = st.tabs(
@@ -413,10 +417,7 @@ def page_data_visualization():
         left, right = st.columns([3, 2])
         left.dataframe(by_type, hide_index=True)
         right.bar_chart(by_type.set_index("Loại")["Số gian lận"])
-        st.caption(
-            "Gian lận chỉ xuất hiện ở TRANSFER và CASH_OUT, nên pipeline chỉ giữ hai loại này "
-            "(bỏ PAYMENT, CASH_IN, DEBIT)."
-        )
+        st.caption("ProductCD thể hiện nhóm sản phẩm trong IEEE-CIS.")
 
     with tab_amount:
         sample = summary["amount_sample"]
@@ -431,7 +432,7 @@ def page_data_visualization():
         ax1.set_ylabel("log(Amount + 1)")
         st.pyplot(fig1)
         plt.close(fig1)
-        st.caption("Mẫu gồm toàn bộ giao dịch gian lận và 50.000 giao dịch bình thường lấy ngẫu nhiên (để vẽ nhanh).")
+        st.caption("Mẫu gồm toàn bộ giao dịch gian lận và tối đa 50.000 giao dịch bình thường lấy ngẫu nhiên.")
 
     with tab_hour:
         by_hour = summary["by_hour"].set_index("hour")["fraud_rate_pct"].rename("Tỷ lệ gian lận (%)")
@@ -441,114 +442,49 @@ def page_data_visualization():
         fraud_by_step = summary["fraud_by_step"]
         fig2, ax2 = plt.subplots(figsize=(10, 3.5))
         ax2.plot(fraud_by_step.index, fraud_by_step.values, color=COLOR_FRAUD, linewidth=1)
-        ax2.axvline(summary["cut_step"], color="black", linestyle="--", label=f"Mốc cắt Train/Test (step {summary['cut_step']})")
-        ax2.set_xlabel("step (1 step = 1 giờ)")
+        ax2.axvline(summary["cut_step"], color="black", linestyle="--", label=f"Mốc Train/Test (ngày {summary['cut_step']})")
+        ax2.set_xlabel("Ngày tương đối (TransactionDT // 86.400)")
         ax2.set_ylabel("Số ca gian lận")
         ax2.legend()
         st.pyplot(fig2)
         plt.close(fig2)
-        st.caption("Chia theo thời gian: các step trước mốc dùng để huấn luyện, các step sau mốc dùng để kiểm tra.")
+        st.caption(
+            "Trục thời gian là ngày tương đối trong IEEE-CIS; đường đứt là mốc chia train/test."
+        )
 
 
 def page_inference():
-    st.title("🤖 Dự Đoán Giao Dịch (Inference)")
-
     models, errors = load_models()
     preprocessor, prep_error = load_preprocessor()
 
-    if prep_error:
-        st.error(prep_error)
     for label, message in errors.items():
         st.warning(f"{label}: {message}. Hãy chạy src/models.py để train mô hình.")
-    if not models or preprocessor is None:
-        return
-
-    for key, value in DEFAULT_INPUT.items():
-        st.session_state.setdefault(key, value)
-
-    st.markdown("Nhập thông số một giao dịch (hoặc chọn ví dụ nhanh) để 4 mô hình cùng dự đoán.")
-    b1, b2, _ = st.columns([1, 1, 3])
-    b1.button("Mẫu: Bình thường", on_click=set_example, args=("normal",))
-    b2.button("Mẫu: Đáng ngờ", on_click=set_example, args=("suspicious",))
-
-    with st.form("inference_form"):
-        col1, col2 = st.columns(2)
-        with col1:
-            st.markdown("**Thông tin giao dịch**")
-            step = st.number_input("Step (thời gian, 1 step = 1 giờ)", min_value=1, max_value=743, step=1, key="in_step")
-            trans_type = st.selectbox("Loại giao dịch (Type)", ALLOWED_TYPES, key="in_type")
-            amount = st.number_input("Số tiền giao dịch (Amount)", min_value=0.0, step=1000.0, key="in_amount")
-        with col2:
-            st.markdown("**Số dư tài khoản**")
-            old_org = st.number_input("Số dư người gửi trước GD (oldbalanceOrg)", min_value=0.0, step=1000.0, key="in_old_org")
-            new_org = st.number_input("Số dư người gửi sau GD (newbalanceOrig)", min_value=0.0, step=1000.0, key="in_new_org")
-            old_dest = st.number_input("Số dư người nhận trước GD (oldbalanceDest)", min_value=0.0, step=1000.0, key="in_old_dest")
-            new_dest = st.number_input("Số dư người nhận sau GD (newbalanceDest)", min_value=0.0, step=1000.0, key="in_new_dest")
-
-        c_a, c_b = st.columns(2)
-        main_model = c_a.selectbox("Mô hình chính", list(models.keys()))
-        threshold = c_b.slider("Ngưỡng cảnh báo gian lận", 0.05, 0.95, 0.50, 0.05)
-        submitted = st.form_submit_button("Dự đoán")
-
-    if not submitted:
-        return
-
-    features = make_feature_row(step, trans_type, amount, old_org, new_org, old_dest, new_dest)
-
-    st.markdown("**Đặc trưng đưa vào mô hình** (trước khi scale):")
-    st.dataframe(features, hide_index=True)
-    st.caption(
-        f"`hour_of_day` = step % 24 = {int(step) % 24}. "
-        "Mô hình không dùng trực tiếp `step`; số tiền và giờ được scale bằng preprocessor đã lưu."
-    )
-
-    try:
-        probabilities = predict_all(models, preprocessor, features)
-    except Exception as exc:  # noqa: BLE001
-        st.error(f"Lỗi dự đoán: {exc}. Kiểm tra mô hình và preprocessor có cùng phiên bản (cùng lần chạy) không.")
-        return
-
-    st.markdown("---")
-    st.subheader("Kết quả dự đoán")
-    prob_main = probabilities[main_model]
-    if prob_main >= threshold:
-        st.error(f"🚨 **CẢNH BÁO: NGHI GIAN LẬN** theo {main_model} (xác suất: {prob_main:.2%})")
-    else:
-        st.success(f"✅ **KHÔNG CẢNH BÁO** theo {main_model} (xác suất gian lận: {prob_main:.2%})")
-    st.progress(prob_main, text=f"{main_model} · xác suất gian lận {prob_main:.1%}")
-
-    result = pd.DataFrame({
-        "Mô hình": list(probabilities.keys()),
-        "Xác suất gian lận": [f"{p:.2%}" for p in probabilities.values()],
-        "Kết luận": ["Nghi gian lận" if p >= threshold else "Bình thường" for p in probabilities.values()],
-    })
-    st.dataframe(result, hide_index=True)
-    st.caption(
-        "Các mô hình huấn luyện bằng RUS thường cho xác suất cao hơn mô hình Class Weight "
-        "(vì tập train đã bị giảm lớp bình thường), nên cùng một ngưỡng có thể cho kết luận khác nhau."
-    )
+    if prep_error:
+        st.error(prep_error)
+    if models and preprocessor is not None:
+        page_ieee_inference(models, preprocessor)
 
 
 def page_model_evaluation():
-    st.title("📈 Đánh Giá Mô Hình")
+    st.title("📈 Đánh Giá LightGBM")
     st.markdown(
-        "Kết quả trên **tập Test** (các step sau mốc cắt thời gian), đọc từ file do `src/evaluation.py` tạo ra. "
+        "Kết quả trên **tập Test** (các giao dịch sau mốc `TransactionDT`), đọc từ file do `src/evaluation.py` tạo ra. "
         "Cột *Lớp 1* là lớp gian lận."
     )
 
-    table_path = TABLES_DIR / "model_comparison.csv"
+    table_path = TABLES_DIR / METRICS_FILE
     if not table_path.exists():
         st.info(f"Chưa có {table_path}. Hãy chạy `python -m src.evaluation` để tạo bảng và biểu đồ.")
         return
 
     df = pd.read_csv(table_path)
-    tab_table, tab_curves, tab_cm = st.tabs(["Bảng so sánh", "ROC và PR", "Confusion Matrix"])
+    tab_table, tab_curves, tab_cm = st.tabs(["Chỉ số LightGBM", "ROC và PR", "Confusion Matrix"])
 
     with tab_table:
         st.dataframe(df, hide_index=True)
         if "PR-AUC" in df.columns:
             best = df.loc[df["PR-AUC"].idxmax()]
-            st.success(f"PR-AUC cao nhất: **{best['Mô hình']}** ({best['PR-AUC']:.4f}).")
+            st.success(f"PR-AUC của **{best['Mô hình']}**: {best['PR-AUC']:.4f}.")
         metric_cols = [c for c in ("Precision (Lớp 1)", "Recall (Lớp 1)", "F1-Score (Lớp 1)", "PR-AUC") if c in df.columns]
         if metric_cols:
             st.bar_chart(df.set_index("Mô hình")[metric_cols])
@@ -559,7 +495,7 @@ def page_model_evaluation():
 
     with tab_curves:
         shown = False
-        for filename, title in (("roc_curve_comparison.png", "ROC Curve"), ("pr_curve_comparison.png", "Precision-Recall Curve")):
+        for filename, title in ((ROC_CURVE_FILE, "ROC Curve"), (PR_CURVE_FILE, "Precision-Recall Curve")):
             path = FIGURES_DIR / filename
             if path.exists():
                 st.markdown(f"**{title}**")
@@ -572,7 +508,7 @@ def page_model_evaluation():
         model_name = st.selectbox("Chọn mô hình", df["Mô hình"].tolist())
         # Cùng quy tắc đặt tên với src.evaluation.plot_confusion_matrix
         safe_name = model_name.lower().replace(" ", "_").replace("(", "").replace(")", "")
-        path = FIGURES_DIR / f"confusion_matrix_{safe_name}.png"
+        path = FIGURES_DIR / f"{CONFUSION_MATRIX_PREFIX}_{safe_name}.png"
         if path.exists():
             st.image(str(path))
         else:

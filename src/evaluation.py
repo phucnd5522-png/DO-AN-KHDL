@@ -1,4 +1,6 @@
 from pathlib import Path
+import sys
+
 import joblib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,6 +15,11 @@ from sklearn.metrics import (
     roc_curve,
 )
 
+if not __package__:
+    project_root = str(Path(__file__).resolve().parent.parent)
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
 from src.config import (
     DEFAULT_PROCESSED_FILE,
     FIGURES_DIR,
@@ -22,11 +29,12 @@ from src.config import (
 )
 
 MODEL_FILES = {
-    "XGBoost (Class Weight)": "xgb_weighted.pkl",
-    "LightGBM (Class Weight)": "lgb_weighted.pkl",
-    "XGBoost (RUS)": "xgb_rus.pkl",
-    "LightGBM (RUS)": "lgb_rus.pkl",
+    "LightGBM (Class Weight)": "lightgbm_ieee_cis.pkl",
 }
+METRICS_FILE = "ieee_cis_metrics.csv"
+ROC_CURVE_FILE = "ieee_cis_roc_curve.png"
+PR_CURVE_FILE = "ieee_cis_pr_curve.png"
+CONFUSION_MATRIX_PREFIX = "ieee_cis_confusion_matrix"
 
 
 def load_test_and_models():
@@ -87,7 +95,7 @@ def plot_confusion_matrix(model_name: str, model, X_test: np.ndarray, y_test: np
     plt.xlabel("Dự đoán")
 
     safe_name = model_name.lower().replace(" ", "_").replace("(", "").replace(")", "")
-    save_path = save_dir / f"confusion_matrix_{safe_name}.png"
+    save_path = save_dir / f"{CONFUSION_MATRIX_PREFIX}_{safe_name}.png"
     plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"Đã lưu biểu đồ tại: {save_path}")
@@ -104,11 +112,11 @@ def plot_roc_curve(models_dict: dict, X_test: np.ndarray, y_test: np.ndarray, sa
     plt.plot([0, 1], [0, 1], "k--", label="Random Classifier")
     plt.xlabel("False Positive Rate")
     plt.ylabel("True Positive Rate")
-    plt.title("ROC Curve Comparison", fontsize=14, fontweight="bold")
+    plt.title("LightGBM ROC Curve", fontsize=14, fontweight="bold")
     plt.legend()
     plt.grid(alpha=0.3)
 
-    save_path = save_dir / "roc_curve_comparison.png"
+    save_path = save_dir / ROC_CURVE_FILE
     plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"Đã lưu biểu đồ tại: {save_path}")
@@ -124,11 +132,11 @@ def plot_pr_curve(models_dict: dict, X_test: np.ndarray, y_test: np.ndarray, sav
 
     plt.xlabel("Recall")
     plt.ylabel("Precision")
-    plt.title("Precision-Recall Curve Comparison", fontsize=14, fontweight="bold")
+    plt.title("LightGBM Precision-Recall Curve", fontsize=14, fontweight="bold")
     plt.legend()
     plt.grid(alpha=0.3)
 
-    save_path = save_dir / "pr_curve_comparison.png"
+    save_path = save_dir / PR_CURVE_FILE
     plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close()
     print(f"Đã lưu biểu đồ tại: {save_path}")
@@ -158,7 +166,7 @@ def main() -> None:
     print("=" * 55)
     print(df_comparison.to_string(index=False))
 
-    table_path = TABLES_DIR / "model_comparison.csv"
+    table_path = TABLES_DIR / METRICS_FILE
     df_comparison.to_csv(table_path, index=False)
     print(f"\nĐã lưu bảng so sánh tại: {table_path}")
 

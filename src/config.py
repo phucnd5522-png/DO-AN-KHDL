@@ -14,8 +14,7 @@ RESULTS_DIR = PROJECT_ROOT / "results"
 FIGURES_DIR = RESULTS_DIR / "figures"
 TABLES_DIR = RESULTS_DIR / "tables"
 
-# Tên file mặc định (chỉnh lại cho khớp tên file thật trong thư mục data/)
-DEFAULT_RAW_FILE = "PS_20174392719_1491204439457_log.csv"
-DEFAULT_CLEAN_FILE = "data_clean.csv"
-DEFAULT_PROCESSED_FILE = "paysim_processed.npz"
-PREPROCESSOR_FILE = "paysim_preprocessor.joblib"
+# Tên file mặc định
+DEFAULT_RAW_FILE = "ieee-fraud-detection.zip"
+DEFAULT_PROCESSED_FILE = "ieee_cis_processed.npz"
+PREPROCESSOR_FILE = "ieee_cis_preprocessor.joblib"
