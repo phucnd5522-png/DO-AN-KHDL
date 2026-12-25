@@ -318,9 +318,21 @@ def page_ieee_inference(models: dict, preprocessor) -> None:
     try:
         transactions = pd.read_csv(transaction_file, low_memory=False)
         identity = pd.read_csv(identity_file, low_memory=False) if identity_file is not None else None
+        # Chuẩn hóa tên cột identity trước khi tạo các đặc trưng.
+        if identity is not None:
+            identity = identity.rename(columns=lambda c: c.replace("id-", "id_"))
+
         features = build_feature_dataframe(transactions, identity)
         features = features.drop(columns=["isFraud"], errors="ignore")
         features = features.reindex(columns=preprocessor.feature_names_in_)
+        # Đồng bộ kiểu dữ liệu các cột phân loại dạng văn bản với bộ mã hóa.
+        encoder = preprocessor.named_transformers_["categorical"]
+        text_cols = [
+            c
+            for c, known in zip(preprocessor.transformers_[1][2], encoder.categories_)
+            if known.dtype == object
+        ]
+        features[text_cols] = features[text_cols].astype(object)
         X = preprocessor.transform(features)
         probabilities = {
             name: model.predict_proba(X)[:, 1]
