@@ -49,7 +49,11 @@ from src.evaluation import (  # noqa: E402
     ROC_CURVE_FILE,
 )
 from src.models import ALERT_THRESHOLDS_FILE, EXPLAINABLE_FEATURES  # noqa: E402
-from src.preprocessing import prepare_inference_features  # noqa: E402
+from src.preprocessing import (  # noqa: E402
+    TRAIN_RATIO,
+    VALIDATION_RATIO,
+    prepare_inference_features,
+)
 
 st.set_page_config(page_title="IEEE-CIS Fraud Detection", page_icon="🛡️", layout="wide")
 
@@ -285,8 +289,10 @@ def compute_eda_summary():
     by_type["fraud_rate_pct"] = by_type["fraud"] / by_type["total"] * 100
 
     sorted_times = np.sort(df["TransactionDT"].to_numpy())
-    cut_time = int(sorted_times[int(len(sorted_times) * 0.8)])
-    cut_step = cut_time // 86_400
+    cut_steps = [
+        int(sorted_times[int(len(sorted_times) * ratio)]) // 86_400
+        for ratio in (TRAIN_RATIO, TRAIN_RATIO + VALIDATION_RATIO)
+    ]
 
     hour = (df["TransactionDT"] % 86_400) // 3_600
     by_hour = df.assign(hour=hour).groupby("hour")["isFraud"].agg(total="size", fraud="sum").reset_index()
@@ -302,7 +308,7 @@ def compute_eda_summary():
     return {
         "n_total": int(len(df)),
         "n_fraud": int(df["isFraud"].sum()),
-        "cut_step": cut_step,
+        "cut_steps": cut_steps,
         "by_type": by_type,
         "by_hour": by_hour,
         "fraud_by_step": fraud_by_step,
@@ -322,10 +328,10 @@ def page_ieee_inference(models: dict, preprocessor, threshold_config: dict) -> N
         f"{threshold_config['review_capacity_per_day']} cảnh báo/ngày ở tập đó; "
         "số cảnh báo thực tế còn tùy thuộc dữ liệu tải lên."
     )
+    main_model = st.selectbox("Mô hình", list(models.keys()))
     with st.form("ieee_inference_form"):
         transaction_file = st.file_uploader("Transaction CSV", type="csv", key="ieee_transactions")
         identity_file = st.file_uploader("Identity CSV (không bắt buộc)", type="csv", key="ieee_identity")
-        main_model = st.selectbox("Mô hình", list(models.keys()))
         default_threshold = float(threshold_config["thresholds"][main_model])
         threshold = st.number_input(
             "Ngưỡng cảnh báo gian lận",
@@ -406,6 +412,7 @@ def page_ieee_inference(models: dict, preprocessor, threshold_config: dict) -> N
                     "explanation": explanation,
                     "model": main_model,
                     "threshold": threshold,
+                    "actual": transactions["isFraud"].to_numpy() if "isFraud" in transactions else None,
                 }
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Không thể xử lý dữ liệu IEEE-CIS: {exc}")
@@ -421,6 +428,13 @@ def page_ieee_inference(models: dict, preprocessor, threshold_config: dict) -> N
     st.caption(
         f"Mô hình: {prediction['model']} · Ngưỡng đã dùng: {prediction['threshold']:.6f}"
     )
+    actual = prediction.get("actual")
+    if actual is not None:
+        flagged = (results["Kết luận"] == "Nghi gian lận").to_numpy()
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Gian lận bắt được", f"{int((flagged & (actual == 1)).sum()):,}")
+        c2.metric("Gian lận bỏ sót", f"{int((~flagged & (actual == 1)).sum()):,}")
+        c3.metric("Cảnh báo nhầm", f"{int((flagged & (actual == 0)).sum()):,}")
     st.dataframe(results.head(1_000), hide_index=True)
     if explanation is not None:
         st.markdown("**Các đặc trưng đóng góp nhiều nhất vào điểm số**")
@@ -475,10 +489,11 @@ def page_intro():
         st.markdown(
             """
             1. **Kết hợp dữ liệu:** ghép `train_transaction.csv` với `train_identity.csv` theo `TransactionID`.
-            2. **Đặc trưng:** dùng các thuộc tính giao dịch/thiết bị, thêm ngày và giờ tương đối,
-               mã hóa biến phân loại và điền giá trị thiếu dựa trên tập train.
-            3. **Chia Train/Test theo thời gian:** dùng `TransactionDT` để giữ các giao dịch cùng thời điểm trong cùng tập.
-            4. **Mô hình:** một LightGBM có trọng số lớp để huấn luyện nhanh trên dữ liệu bảng mất cân bằng.
+            2. **Đặc trưng:** thuộc tính giao dịch/thiết bị, ngày và giờ tương đối, lịch sử `card1`
+               (chỉ tính từ giao dịch trước đó). Biến phân loại được mã hóa, giá trị số bị thiếu để LightGBM tự xử lý.
+            3. **Chia theo thời gian:** 60% train, 20% validation, 20% test theo `TransactionDT`.
+            4. **Mô hình:** hai LightGBM (đầy đủ đặc trưng và dễ giải thích), dừng sớm trên validation.
+               Ngưỡng cảnh báo cũng được chọn trên validation.
             """
         )
     st.info(
@@ -531,14 +546,15 @@ def page_data_visualization():
         fraud_by_step = summary["fraud_by_step"]
         fig2, ax2 = plt.subplots(figsize=(10, 3.5))
         ax2.plot(fraud_by_step.index, fraud_by_step.values, color=COLOR_FRAUD, linewidth=1)
-        ax2.axvline(summary["cut_step"], color="black", linestyle="--", label=f"Mốc Train/Test (ngày {summary['cut_step']})")
+        for step, label, style in zip(summary["cut_steps"], ("Train/Validation", "Validation/Test"), ("--", ":")):
+            ax2.axvline(step, color="black", linestyle=style, label=f"Mốc {label} (ngày {step})")
         ax2.set_xlabel("Ngày tương đối (TransactionDT // 86.400)")
         ax2.set_ylabel("Số ca gian lận")
         ax2.legend()
         st.pyplot(fig2)
         plt.close(fig2)
         st.caption(
-            "Trục thời gian là ngày tương đối trong IEEE-CIS; đường đứt là mốc chia train/test."
+            "Trục thời gian là ngày tương đối trong IEEE-CIS; hai đường dọc là mốc chia train/validation/test."
         )
 
 
